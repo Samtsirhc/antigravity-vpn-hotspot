@@ -278,15 +278,16 @@ export function evaluateAuditReport(params: {
   // 6. Windows NAT / Forwarding / Firewall Health
   const sharedRunning = params.network.services.SharedAccess?.status === "Running";
   const icsRunning = params.network.services.icssvc?.status === "Running";
-  const mihomoPrivate = params.network.mihomoAdapter?.networkCategory === "Private";
+  const mihomoCategory = params.network.mihomoAdapter?.networkCategory ?? "未知";
+  const mihomoTrusted = mihomoCategory === "Private" || mihomoCategory === "DomainAuthenticated";
   const hotspotFwdEnabled = hotspotNic?.forwarding === "Enabled";
 
   if (!params.network.tethering?.isOn) {
     checks.push({
       id: "win-routing",
       label: "Windows 热点转发与 NAT",
-      status: mihomoPrivate ? "pass" : "warn",
-      detail: `Mihomo 网卡分类=${params.network.mihomoAdapter?.networkCategory ?? "未知"} · 热点未启动`,
+      status: mihomoTrusted ? "pass" : "warn",
+      detail: `Mihomo 网卡分类=${mihomoCategory} · 热点未启动`,
     });
   } else if (!sharedRunning || !icsRunning) {
     score -= 20;
@@ -310,14 +311,14 @@ export function evaluateAuditReport(params: {
       fixHint: "点击「一键管理员修复」启用热点 IPv4 转发，或切换至「全局托管模式」",
     });
     recommendations.push("热点网卡 IPv4 Forwarding 未启用：点击「一键管理员修复」或切换全局托管模式");
-  } else if (!mihomoPrivate) {
+  } else if (!mihomoTrusted) {
     score -= 8;
     needsAdminRepair = true;
     checks.push({
       id: "win-routing",
       label: "Windows 热点转发与 NAT",
       status: "warn",
-      detail: `Mihomo 网卡网络配置为 ${params.network.mihomoAdapter?.networkCategory}（建议 Private）`,
+      detail: `Mihomo 网卡网络配置为 ${mihomoCategory}（建议 Private 或 DomainAuthenticated）`,
       fixHint: "点击「一键管理员修复」",
     });
   } else {

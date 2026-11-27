@@ -6,17 +6,25 @@
  *
  * What this enables:
  * 1. Dedicated `Hotspot` selector group populated with all real nodes (excluding info entries).
- * 2. `SRC-IP-CIDR,192.168.137.0/24,Hotspot` rule so mobile hotspot clients route 100% through
- *    the chosen country node while the host PC stays in normal `rule` mode.
- * 3. Local-only `hotspot-probe` listener on 127.0.0.1:17897 bound directly to `Hotspot` for
+ * 2. Dual-match hotspot routing that handles BOTH direct L3 forwarding (`192.168.137.0/24`)
+ *    AND Windows Mobile Hotspot ICS SNAT (where Windows rewrites client source IP to `198.18.0.1`
+ *    with an empty local process name):
+ *      - `SRC-IP-CIDR,192.168.137.0/24,Hotspot`
+ *      - `AND,((IN-TYPE,TUN),(NOT,((PROCESS-NAME-REGEX,.+)))),Hotspot`
+ *    Local PC processes always have a non-empty process name under `find-process-mode: always`,
+ *    so they fall through cleanly to your normal `rule` mode rules!
+ * 3. Excludes private subnets & public IPv6 (`2000::/3`) from TUN routes to prevent IPv6/LAN conflicts.
+ * 4. Local-only `hotspot-probe` listener on 127.0.0.1:17897 bound directly to `Hotspot` for
  *    real-time exit IP & geo verification.
- * 4. Anti-leak overseas DoH routed via `#Hotspot` with DNS IPv6 disabled (`gvisor` TUN stack).
+ * 5. Anti-leak overseas DoH routed via `#Hotspot` with DNS IPv6 disabled (`gvisor` TUN stack).
  */
 function main(config) {
   const infoNodePattern = /(剩余流量|套餐到期|过期时间|官网|重置|Traffic|Expire)/i;
   const allProxies = Array.isArray(config.proxies)
     ? config.proxies.map((p) => p && p.name).filter((n) => n && !infoNodePattern.test(n))
     : [];
+
+  config["find-process-mode"] = "always";
 
   config["proxy-groups"] = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
   if (!config["proxy-groups"].some((g) => g && g.name === "Hotspot") && allProxies.length > 0) {
@@ -32,6 +40,18 @@ function main(config) {
   config.tun = config.tun || {};
   config.tun.stack = "gvisor";
   config.tun["dns-hijack"] = ["any:53", "tcp://any:53"];
+  const existingExclude = Array.isArray(config.tun["route-exclude-address"])
+    ? config.tun["route-exclude-address"]
+    : [];
+  const requiredExclude = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "2000::/3",
+  ];
+  config.tun["route-exclude-address"] = Array.from(
+    new Set([...existingExclude, ...requiredExclude])
+  );
 
   config.listeners = Array.isArray(config.listeners) ? config.listeners : [];
   if (allProxies.length > 0 && !config.listeners.some((l) => l && l.name === "hotspot-probe")) {
@@ -70,11 +90,16 @@ function main(config) {
     ],
   };
 
+  // Hotspot traffic (direct 192.168.137.0/24 OR ICS-SNATed TUN traffic without a local process)
+  // routes 100% through Hotspot; local PC processes fall through to your normal rules below.
+  // Tip: If you want ALL local PC TUN traffic forced DIRECT (only System Proxy uses rules),
+  // add "AND,((IN-TYPE,TUN),(PROCESS-NAME-REGEX,.+)),DIRECT" right before the SNAT rule.
   const hotspotRules =
     allProxies.length > 0
       ? [
           "IP-CIDR,192.168.137.1/32,DIRECT,no-resolve",
           "SRC-IP-CIDR,192.168.137.0/24,Hotspot",
+          "AND,((IN-TYPE,TUN),(NOT,((PROCESS-NAME-REGEX,.+)))),Hotspot",
         ]
       : [];
 

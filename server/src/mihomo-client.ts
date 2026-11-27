@@ -179,8 +179,14 @@ export class MihomoClient {
       const sourceIP = String(m.sourceIP ?? "");
       const destinationIP = String(m.destinationIP ?? "");
       const host = String(m.host ?? "");
+      const processName = String(m.process ?? "");
+      const connType = String(m.type ?? "");
+      const inboundName = String(m.inboundName ?? "");
       const chains = Array.isArray(c.chains) ? c.chains.map(String) : [];
-      const isHotspotClient = sourceIP.startsWith("192.168.137.");
+      const isTunInbound = connType.toLowerCase() === "tun" || inboundName.toUpperCase().includes("TUN");
+      const isHotspotClient =
+        sourceIP.startsWith("192.168.137.") ||
+        (isTunInbound && !processName && (sourceIP === "198.18.0.1" || chains.includes("Hotspot")));
       const isPrivateDest =
         destinationIP.startsWith("192.168.") ||
         destinationIP.startsWith("10.") ||
@@ -316,6 +322,23 @@ export class TrafficStreamMonitor {
       this.req.destroy();
       this.req = null;
     }
+  }
+
+  reconnectNow(): void {
+    this.stopped = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.req) {
+      try {
+        this.req.destroy();
+      } catch {
+        // ignore
+      }
+      this.req = null;
+    }
+    this.connect();
   }
 
   getSnapshot(): { currentUp: number; currentDown: number; history: TrafficPoint[] } {

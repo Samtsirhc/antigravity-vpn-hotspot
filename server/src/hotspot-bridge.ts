@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { HotspotBand, HotspotStatus, NetworkInspection } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+const NETWORK_CACHE_TTL_MS = 8000;
 
 function encodeUtf8Base64(text: string): string {
   return Buffer.from(text, "utf8").toString("base64");
@@ -34,10 +35,17 @@ function parseTrailingJson<T>(stdout: string): T {
 export class HotspotBridge {
   private readonly scriptsDir: string;
   private readonly dataDir: string;
+  private lastNetInspect: NetworkInspection | null = null;
+  private lastNetInspectAt = 0;
+  private netInspectInFlight: Promise<NetworkInspection> | null = null;
 
   constructor(pluginRoot: string, dataDir: string) {
     this.scriptsDir = path.join(pluginRoot, "server", "scripts");
     this.dataDir = dataDir;
+  }
+
+  invalidateNetworkCache(): void {
+    this.lastNetInspectAt = 0;
   }
 
   private async runPsScript<T>(scriptName: string, extraArgs: string[], timeoutMs = 20000): Promise<T> {
@@ -53,7 +61,7 @@ export class HotspotBridge {
 
   async getStatus(): Promise<HotspotStatus> {
     try {
-      return await this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", ["-Action", "status"], 12000);
+      return await this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", ["-Action", "status"], 15000);
     } catch (err) {
       return {
         ok: false,
@@ -74,11 +82,19 @@ export class HotspotBridge {
     if (opts.ssid) args.push("-SsidBase64", encodeUtf8Base64(opts.ssid));
     if (opts.passphrase) args.push("-PassphraseBase64", encodeUtf8Base64(opts.passphrase));
     if (opts.band) args.push("-Band", opts.band);
-    return this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", args, 25000);
+    try {
+      return await this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", args, 25000);
+    } finally {
+      this.invalidateNetworkCache();
+    }
   }
 
   async stop(): Promise<HotspotStatus> {
-    return this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", ["-Action", "stop"], 15000);
+    try {
+      return await this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", ["-Action", "stop"], 15000);
+    } finally {
+      this.invalidateNetworkCache();
+    }
   }
 
   async configure(opts: { ssid?: string; passphrase?: string; band?: HotspotBand }): Promise<HotspotStatus> {
@@ -86,26 +102,63 @@ export class HotspotBridge {
     if (opts.ssid) args.push("-SsidBase64", encodeUtf8Base64(opts.ssid));
     if (opts.passphrase) args.push("-PassphraseBase64", encodeUtf8Base64(opts.passphrase));
     if (opts.band) args.push("-Band", opts.band);
-    return this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", args, 25000);
+    try {
+      return await this.runPsScript<HotspotStatus>("hotspot-ctl.ps1", args, 25000);
+    } finally {
+      this.invalidateNetworkCache();
+    }
   }
 
-  async inspectNetwork(): Promise<NetworkInspection> {
-    try {
-      return await this.runPsScript<NetworkInspection>("net-inspect.ps1", [], 12000);
-    } catch (err) {
-      return {
-        ok: false,
-        isAdmin: false,
-        tethering: null,
-        hotspotAdapter: null,
-        mihomoAdapter: null,
-        wlanAdapter: null,
-        services: { icssvc: null, SharedAccess: null },
-        firewall: { hotspotRulePresent: false, ruleName: "", profiles: [] },
-        clients: [],
-        error: err instanceof Error ? err.message : String(err),
-      };
+  async inspectNetwork(options?: { force?: boolean }): Promise<NetworkInspection> {
+    const force = Boolean(options?.force);
+    const now = Date.now();
+
+    if (!force && this.lastNetInspect && now - this.lastNetInspectAt < NETWORK_CACHE_TTL_MS) {
+      return this.lastNetInspect;
     }
+
+    if (!force && this.netInspectInFlight) {
+      return this.netInspectInFlight;
+    }
+
+    const runPromise = (async (): Promise<NetworkInspection> => {
+      try {
+        const fresh = await this.runPsScript<NetworkInspection>("net-inspect.ps1", [], 15000);
+        if (fresh && fresh.ok) {
+          this.lastNetInspect = fresh;
+          this.lastNetInspectAt = Date.now();
+          return fresh;
+        }
+        return this.lastNetInspect ?? fresh;
+      } catch (err) {
+        if (this.lastNetInspect) {
+          return this.lastNetInspect;
+        }
+        return {
+          ok: false,
+          isAdmin: false,
+          tethering: null,
+          hotspotAdapter: null,
+          mihomoAdapter: null,
+          wlanAdapter: null,
+          services: { icssvc: null, SharedAccess: null },
+          firewall: { hotspotRulePresent: false, ruleName: "", profiles: [] },
+          clients: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    })();
+
+    if (!force) {
+      this.netInspectInFlight = runPromise;
+      runPromise.finally(() => {
+        if (this.netInspectInFlight === runPromise) {
+          this.netInspectInFlight = null;
+        }
+      });
+    }
+
+    return runPromise;
   }
 
   async triggerAdminRepair(resetNat = false): Promise<{
@@ -145,6 +198,8 @@ export class HotspotBridge {
         windowsHide: true,
       });
 
+      this.invalidateNetworkCache();
+
       if (fs.existsSync(resultPath)) {
         const raw = fs.readFileSync(resultPath, "utf8").replace(/^\uFEFF/, "");
         return JSON.parse(raw) as { ok: boolean; actions: string[]; errors: string[] };
@@ -156,6 +211,7 @@ export class HotspotBridge {
         error: "No result file returned",
       };
     } catch (err) {
+      this.invalidateNetworkCache();
       return {
         ok: false,
         actions: [],

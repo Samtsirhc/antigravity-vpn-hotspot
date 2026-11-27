@@ -2,7 +2,7 @@
   "name": "vpn-hotspot",
   "displayName": "VPN 热点控制台",
   "description": "一键启停 Windows 移动热点并切换美国、日本、新加坡等 VPN 地区节点，内置实时流量波形、接入设备监控、连接审计与防泄露体检。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": {
     "name": "Samtsirhc",
     "url": "https://github.com/Samtsirhc"

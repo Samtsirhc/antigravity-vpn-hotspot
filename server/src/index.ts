@@ -60,6 +60,7 @@ let localCfg = readClashLocalConfig();
 const mihomo = new MihomoClient(localCfg.controllerUrl, localCfg.secret);
 
 let cachedHotspotOn = false;
+let lastClashOnline: boolean | null = null;
 let lastExitInfo: ExitIpInfo | null = null;
 let lastAuditReport: AuditReport | null = null;
 const delayCache = new Map<string, number | null>();
@@ -117,13 +118,14 @@ function formatBytes(bytes: number): string {
 
 async function collectDashboard(options?: {
   refreshExitIp?: boolean;
+  forceInspect?: boolean;
   hotspotOverride?: HotspotStatus;
 }): Promise<DashboardPayload> {
   refreshLocalConfig();
   const settings = store.getSettings();
 
   const [netInspect, versionRes, configsRes, proxiesRes, connsRes] = await Promise.all([
-    bridge.inspectNetwork(),
+    bridge.inspectNetwork({ force: Boolean(options?.forceInspect) }),
     mihomo.getVersion().catch(() => null),
     mihomo.getConfigs().catch(() => null),
     mihomo.getProxies().catch(() => null),
@@ -154,6 +156,15 @@ async function collectDashboard(options?: {
   }
 
   const clashOnline = Boolean(versionRes && configsRes);
+  const clashRecovered = clashOnline && lastClashOnline === false;
+  lastClashOnline = clashOnline;
+
+  if (clashRecovered) {
+    trafficMonitor.reconnectNow();
+    if (lastAuditReport?.checks.some((c) => c.id === "clash-api" && c.status === "fail")) {
+      lastAuditReport = null;
+    }
+  }
   let hasHotspotGroup = false;
   let activeGroup = "GLOBAL";
   let activeNode: string | null = null;
@@ -193,7 +204,10 @@ async function collectDashboard(options?: {
   const activeRegionCode = activeNode ? classifyNodeRegion(activeNode).code : null;
   const regions = buildRegionGroups(nodes, activeNode);
 
-  if (options?.refreshExitIp && clashOnline) {
+  const shouldProbeExitIp = Boolean(
+    clashOnline && (options?.refreshExitIp || (clashRecovered && (!lastExitInfo || !lastExitInfo.ok)))
+  );
+  if (shouldProbeExitIp) {
     const probe = getProbeProxy(settings.routingMode, hasHotspotGroup);
     lastExitInfo = await probeExitIp(probe.url, probe.label);
   }
@@ -257,12 +271,14 @@ async function collectDashboard(options?: {
   const hotspotForwarding = netInspect.hotspotAdapter?.forwarding ?? "Unknown";
   const mihomoCategory = netInspect.mihomoAdapter?.networkCategory ?? "Unknown";
 
+  const mihomoTrusted = mihomoCategory === "Private" || mihomoCategory === "DomainAuthenticated";
+
   const needsAdminRepair =
     hotspot.isOn &&
     (hotspotIpv6Disabled === false ||
       sharedStatus !== "Running" ||
       icsStatus !== "Running" ||
-      mihomoCategory !== "Private" ||
+      !mihomoTrusted ||
       (settings.routingMode === "hotspot-split" && hotspotForwarding !== "Enabled"));
 
   return {
@@ -506,7 +522,7 @@ function readUiHtml(): string {
 const server = new McpServer(
   {
     name: "vpn-hotspot-control",
-    version: "1.0.0",
+    version: "1.0.1",
   },
   {
     capabilities: {
@@ -576,7 +592,7 @@ server.registerTool(
   },
   async (args) => {
     const shouldProbe = args?.refreshExitIp ?? !lastExitInfo;
-    const dash = await collectDashboard({ refreshExitIp: shouldProbe });
+    const dash = await collectDashboard({ refreshExitIp: shouldProbe, forceInspect: true });
     return {
       content: [{ type: "text", text: summarizeDashboardText(dash, "VPN 热点控制台已就绪：") }],
       structuredContent: dash as unknown as Record<string, unknown>,
@@ -862,7 +878,7 @@ server.registerTool(
     refreshLocalConfig();
     const settings = store.getSettings();
     const [netInspect, configsRes, proxiesRes, connsRes] = await Promise.all([
-      bridge.inspectNetwork(),
+      bridge.inspectNetwork({ force: true }),
       mihomo.getConfigs().catch(() => null),
       mihomo.getProxies().catch(() => null),
       mihomo.getConnections().catch(() => null),
@@ -928,11 +944,16 @@ server.registerTool(
     description: "App-only polling endpoint for live metrics, devices, and hotspot state.",
     inputSchema: {
       refreshExitIp: z.boolean().optional(),
+      forceRefresh: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
-    const dash = await collectDashboard({ refreshExitIp: Boolean(args?.refreshExitIp) });
+    const force = Boolean(args?.forceRefresh);
+    const dash = await collectDashboard({
+      refreshExitIp: Boolean(args?.refreshExitIp || force),
+      forceInspect: force,
+    });
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: dash as unknown as Record<string, unknown>,

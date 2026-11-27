@@ -1,6 +1,8 @@
 ﻿<#
 .SYNOPSIS
     Non-admin WinRT Windows Mobile Hotspot controller returning UTF-8 JSON.
+    Prefers binding Tethering to the active Mihomo/Meta/Wintun TUN profile when available
+    to prevent ICS/NAT conflicts with physical Ethernet adapters.
 #>
 param(
     [ValidateSet("status", "start", "stop", "configure")]
@@ -69,7 +71,48 @@ try {
         }
     }
 
-    $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+    function Resolve-TetheringProfile {
+        # Prefer the active Mihomo / Meta / Wintun TUN adapter profile so ICS binds to TUN
+        # instead of colliding with physical Ethernet adapters.
+        $tunAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -eq "Up" -and (
+                $_.Name -in @("Mihomo", "Meta") -or
+                $_.InterfaceDescription -like "*Meta Tunnel*" -or
+                $_.InterfaceDescription -like "*Wintun*"
+            )
+        })
+        $tunGuids = @{}
+        foreach ($nic in $tunAdapters) {
+            if ($nic.InterfaceGuid) {
+                $tunGuids[([string]$nic.InterfaceGuid).Trim('{}').ToLowerInvariant()] = $true
+            }
+        }
+
+        try {
+            $allProfiles = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
+            foreach ($p in $allProfiles) {
+                if (-not $p) { continue }
+                $isTunProfile = $false
+                if ($p.NetworkAdapter -and $p.NetworkAdapter.NetworkAdapterId) {
+                    $pidStr = ([string]$p.NetworkAdapter.NetworkAdapterId).Trim('{}').ToLowerInvariant()
+                    if ($tunGuids.ContainsKey($pidStr)) { $isTunProfile = $true }
+                }
+                if (-not $isTunProfile -and $p.ProfileName -and ($p.ProfileName -match '^(Mihomo|Meta)$|Meta Tunnel|Wintun')) {
+                    $isTunProfile = $true
+                }
+                if ($isTunProfile) {
+                    $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::GetTetheringCapabilityFromConnectionProfile($p).ToString()
+                    if ($cap -eq "Enabled") {
+                        return $p
+                    }
+                }
+            }
+        } catch {}
+
+        return [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+    }
+
+    $profile = Resolve-TetheringProfile
     if (-not $profile) {
         Emit-Json @{
             ok = $false

@@ -98,10 +98,20 @@ export const App: React.FC = () => {
   const pollInFlightRef = useRef(false);
   const connInFlightRef = useRef(false);
   const actionInFlightRef = useRef(false);
+  const prevClashOnlineRef = useRef<boolean | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  useEffect(() => {
+    if (!dashboard) return;
+    const online = dashboard.clash.online;
+    if (prevClashOnlineRef.current === false && online) {
+      showToast("Clash Verge 已恢复连接");
+    }
+    prevClashOnlineRef.current = online;
+  }, [dashboard, showToast]);
 
   useEffect(() => {
     if (!toast) return;
@@ -128,7 +138,7 @@ export const App: React.FC = () => {
   }, []);
 
   const { app, isConnected, error } = useApp({
-    appInfo: { name: "vpn-hotspot-console", version: "1.0.0" },
+    appInfo: { name: "vpn-hotspot-console", version: "1.0.1" },
     capabilities: {},
     onAppCreated: (createdApp) => {
       createdApp.ontoolresult = (result) => {
@@ -331,6 +341,28 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleManualRefresh = () => {
+    runAction("refresh", async () => {
+      const data = await callTool<DashboardPayload>("app_poll_dashboard", {
+        forceRefresh: true,
+        refreshExitIp: true,
+      });
+      if (data) {
+        setDashboard(data);
+        syncSettingsFromPayload(data);
+        if (data.clash.online) {
+          showToast(
+            data.exitInfo?.ok
+              ? `已刷新状态 · 出口 ${data.exitInfo.ip} (${data.exitInfo.country})`
+              : "已刷新热点与节点状态"
+          );
+        } else {
+          showToast("仍无法连接 Clash Verge 外部控制接口，请确认外部控制已开启");
+        }
+      }
+    });
+  };
+
   const handleRunAudit = () => {
     setActiveTab("audit");
     runAction("audit", async () => {
@@ -507,9 +539,14 @@ export const App: React.FC = () => {
             <AlertTriangle size={16} />
             <span>{dashboard.clash.error || "Clash Verge 外部控制 API 未连接"}</span>
           </div>
-          <button className="btn" onClick={() => handleRunAudit()} disabled={Boolean(busyAction)}>
-            查看诊断
-          </button>
+          <div className="alert-actions">
+            <button className="btn primary" onClick={handleManualRefresh} disabled={Boolean(busyAction)}>
+              <RefreshCw size={13} className={busyAction === "refresh" ? "spin" : ""} /> 重新连接
+            </button>
+            <button className="btn" onClick={() => handleRunAudit()} disabled={Boolean(busyAction)}>
+              查看诊断
+            </button>
+          </div>
         </div>
       )}
 
@@ -590,6 +627,9 @@ export const App: React.FC = () => {
                 <Globe size={12} /> 全局托管
               </button>
             </div>
+            <button className="btn" onClick={handleManualRefresh} disabled={Boolean(busyAction)} title="强制刷新网卡状态与出口 IP">
+              <RefreshCw size={13} className={busyAction === "refresh" ? "spin" : ""} /> 刷新
+            </button>
             <button className="btn" onClick={() => setQrOpen(true)} title="显示 Wi-Fi 扫码连接二维码">
               <QrCode size={14} /> 扫码连网
             </button>

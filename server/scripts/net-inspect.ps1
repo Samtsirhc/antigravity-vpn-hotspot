@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
     Non-admin Windows network, adapter, ARP clients, and hotspot service inspector returning UTF-8 JSON.
+    Supports Wi-Fi 7 HBS hotspot adapters (192.168.137.1 lookup), Meta/Wintun TUN adapters,
+    and CIM-filtered firewall queries for fast polling.
 #>
 $ErrorActionPreference = "SilentlyContinue"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -9,10 +11,18 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 try {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-    # Hotspot virtual adapter
-    $hotspotNic = Get-NetAdapter | Where-Object {
-        $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*" -and $_.Status -eq "Up"
-    } | Select-Object -First 1
+    # Hotspot virtual adapter: prefer 192.168.137.1 IP lookup (covers Wi-Fi 7 HBS / Qualcomm FastConnect 7800),
+    # then fall back to Microsoft Wi-Fi Direct Virtual Adapter
+    $hotspotNic = $null
+    $hotspotIpObj = Get-NetIPAddress -IPAddress "192.168.137.1" -AddressFamily IPv4 | Select-Object -First 1
+    if ($hotspotIpObj) {
+        $hotspotNic = Get-NetAdapter -InterfaceIndex $hotspotIpObj.InterfaceIndex | Select-Object -First 1
+    }
+    if (-not $hotspotNic) {
+        $hotspotNic = Get-NetAdapter | Where-Object {
+            $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*" -and $_.Status -eq "Up"
+        } | Select-Object -First 1
+    }
     if (-not $hotspotNic) {
         $hotspotNic = Get-NetAdapter | Where-Object {
             $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*"
@@ -22,7 +32,11 @@ try {
     $hotspotInfo = $null
     $clients = @()
     if ($hotspotNic) {
-        $hIp = (Get-NetIPAddress -InterfaceIndex $hotspotNic.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+        $hIp = if ($hotspotIpObj -and $hotspotIpObj.InterfaceIndex -eq $hotspotNic.ifIndex) {
+            [string]$hotspotIpObj.IPAddress
+        } else {
+            (Get-NetIPAddress -InterfaceIndex $hotspotNic.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+        }
         $hIpv6Binding = Get-NetAdapterBinding -Name $hotspotNic.Name -ComponentID ms_tcpip6
         $hIpIf = Get-NetIPInterface -InterfaceIndex $hotspotNic.ifIndex -AddressFamily IPv4 | Select-Object -First 1
 
@@ -56,10 +70,21 @@ try {
         }
     }
 
-    # Mihomo TUN adapter
+    # Mihomo / Meta / Wintun TUN adapter (prefer Up)
     $mihomoNic = Get-NetAdapter | Where-Object {
-        $_.Name -eq "Mihomo" -or $_.InterfaceDescription -like "*Meta Tunnel*" -or $_.InterfaceDescription -like "*Wintun*"
+        $_.Status -eq "Up" -and (
+            $_.Name -in @("Mihomo", "Meta") -or
+            $_.InterfaceDescription -like "*Meta Tunnel*" -or
+            $_.InterfaceDescription -like "*Wintun*"
+        )
     } | Select-Object -First 1
+    if (-not $mihomoNic) {
+        $mihomoNic = Get-NetAdapter | Where-Object {
+            $_.Name -in @("Mihomo", "Meta") -or
+            $_.InterfaceDescription -like "*Meta Tunnel*" -or
+            $_.InterfaceDescription -like "*Wintun*"
+        } | Select-Object -First 1
+    }
 
     $mihomoInfo = $null
     if ($mihomoNic) {
@@ -79,8 +104,14 @@ try {
         }
     }
 
-    # WLAN physical radio
-    $wlanNic = Get-NetAdapter -Name "WLAN" | Select-Object -First 1
+    # Physical WLAN radio (match WLAN*, prefer Up, exclude hotspot virtual NIC)
+    $wlanCandidates = @(Get-NetAdapter -Name "WLAN*" | Where-Object {
+        (-not $hotspotNic) -or ($_.ifIndex -ne $hotspotNic.ifIndex)
+    })
+    $wlanNic = ($wlanCandidates | Where-Object { $_.Status -eq "Up" } | Select-Object -First 1)
+    if (-not $wlanNic) {
+        $wlanNic = $wlanCandidates | Select-Object -First 1
+    }
     $wlanInfo = if ($wlanNic) {
         @{
             name = [string]$wlanNic.Name
@@ -93,20 +124,46 @@ try {
     $icssvc = Get-Service -Name "icssvc"
     $sharedAccess = Get-Service -Name "SharedAccess"
 
-    # Firewall rule check
-    $fwRule = Get-NetFirewallRule | Where-Object {
-        ($_.DisplayName -eq "Allow-VPN-Hotspot" -or $_.DisplayName -like "Allow-*-Hotspot") -and $_.Enabled -eq "True"
+    # Firewall rule check (CIM-filtered DisplayName wildcard for fast query)
+    $fwRule = Get-NetFirewallRule -DisplayName "Allow-*-Hotspot" | Where-Object {
+        $_.Enabled -eq "True"
     } | Select-Object -First 1
     $fwProfiles = Get-NetFirewallProfile | ForEach-Object {
         @{ name = [string]$_.Name; enabled = [bool]$_.Enabled }
     }
 
-    # WinRT Hotspot quick summary
+    # WinRT Hotspot quick summary (prefer TUN profile if available)
     $tethering = $null
     try {
         [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType = WindowsRuntime] | Out-Null
         [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
-        $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+
+        $profile = $null
+        if ($mihomoNic -and $mihomoNic.Status -eq "Up") {
+            $tunGuid = if ($mihomoNic.InterfaceGuid) { ([string]$mihomoNic.InterfaceGuid).Trim('{}').ToLowerInvariant() } else { "" }
+            foreach ($p in [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()) {
+                if (-not $p) { continue }
+                $matched = $false
+                if ($tunGuid -and $p.NetworkAdapter -and $p.NetworkAdapter.NetworkAdapterId) {
+                    if (([string]$p.NetworkAdapter.NetworkAdapterId).Trim('{}').ToLowerInvariant() -eq $tunGuid) {
+                        $matched = $true
+                    }
+                }
+                if (-not $matched -and $p.ProfileName -and ($p.ProfileName -match '^(Mihomo|Meta)$|Meta Tunnel|Wintun')) {
+                    $matched = $true
+                }
+                if ($matched) {
+                    $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::GetTetheringCapabilityFromConnectionProfile($p).ToString()
+                    if ($cap -eq "Enabled") {
+                        $profile = $p
+                        break
+                    }
+                }
+            }
+        }
+        if (-not $profile) {
+            $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+        }
         if ($profile) {
             $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
             $cfg = $tm.GetCurrentAccessPointConfiguration()

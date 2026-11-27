@@ -1,6 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Elevated one-click Windows hotspot network repair script (IPv6 anti-leak, IPv4 forwarding, Mihomo Private profile, Firewall, optional SharedAccess/icssvc reset).
+    Elevated one-click Windows hotspot network repair script (IPv6 anti-leak, IPv4 forwarding,
+    Mihomo Private/Domain profile, Firewall, optional SharedAccess/icssvc reset).
+    Supports Wi-Fi 7 HBS adapters via 192.168.137.1 lookup and enterprise domain environments.
 #>
 param(
     [switch]$ResetNat,
@@ -40,34 +42,58 @@ try {
         }
     }
 
-    # 2. Mihomo profile -> Private + IPv4 forwarding
-    $mihomo = Get-NetAdapter | Where-Object {
-        $_.Name -eq "Mihomo" -or $_.InterfaceDescription -like "*Meta Tunnel*"
+    # 2. Mihomo / Meta / Wintun profile -> Private (skip if already Private or DomainAuthenticated) + IPv4 forwarding
+    $mihomo = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -eq "Up" -and (
+            $_.Name -in @("Mihomo", "Meta") -or
+            $_.InterfaceDescription -like "*Meta Tunnel*" -or
+            $_.InterfaceDescription -like "*Wintun*"
+        )
     } | Select-Object -First 1
+    if (-not $mihomo) {
+        $mihomo = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -in @("Mihomo", "Meta") -or
+            $_.InterfaceDescription -like "*Meta Tunnel*" -or
+            $_.InterfaceDescription -like "*Wintun*"
+        } | Select-Object -First 1
+    }
 
     if ($mihomo) {
         try {
-            Set-NetConnectionProfile -InterfaceIndex $mihomo.ifIndex -NetworkCategory Private -ErrorAction Stop
-            Add-Action "已将 Mihomo 网卡网络配置设为 Private"
+            $mProf = Get-NetConnectionProfile -InterfaceIndex $mihomo.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($mProf -and $mProf.NetworkCategory -in @("Private", "DomainAuthenticated")) {
+                Add-Action "Mihomo 网卡 ($($mihomo.Name)) 网络配置已为 $($mProf.NetworkCategory)（可信网络）"
+            } else {
+                Set-NetConnectionProfile -InterfaceIndex $mihomo.ifIndex -NetworkCategory Private -ErrorAction Stop
+                Add-Action "已将 Mihomo 网卡 ($($mihomo.Name)) 网络配置设为 Private"
+            }
         } catch {
             Add-Err "设置 Mihomo Private 失败: $($_.Exception.Message)"
         }
         try {
             Set-NetIPInterface -InterfaceIndex $mihomo.ifIndex -AddressFamily IPv4 -Forwarding Enabled -ErrorAction Stop
-            Add-Action "已确认 Mihomo 网卡启用 IPv4 转发"
+            Add-Action "已确认 Mihomo 网卡 ($($mihomo.Name)) 启用 IPv4 转发"
         } catch {
             Add-Err "设置 Mihomo IPv4 转发失败: $($_.Exception.Message)"
         }
     } else {
-        Add-Err "未检测到 Mihomo 虚拟网卡，请确认 Clash Verge 已开启 TUN 模式"
+        Add-Err "未检测到 Mihomo / Meta 虚拟网卡，请确认 Clash Verge 已开启 TUN 模式"
     }
 
-    # 3. Hotspot virtual adapter: enable IPv4 forwarding + disable IPv6
-    $hotspot = Get-NetAdapter | Where-Object {
-        $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*" -and $_.Status -eq "Up"
-    } | Select-Object -First 1
+    # 3. Hotspot virtual adapter: lookup via 192.168.137.1 first (supports Wi-Fi 7 HBS / Qualcomm FastConnect 7800),
+    # then fall back to Microsoft Wi-Fi Direct Virtual Adapter
+    $hotspot = $null
+    $hotspotIpObj = Get-NetIPAddress -IPAddress "192.168.137.1" -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hotspotIpObj) {
+        $hotspot = Get-NetAdapter -InterfaceIndex $hotspotIpObj.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
     if (-not $hotspot) {
-        $hotspot = Get-NetAdapter | Where-Object {
+        $hotspot = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*" -and $_.Status -eq "Up"
+        } | Select-Object -First 1
+    }
+    if (-not $hotspot) {
+        $hotspot = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
             $_.InterfaceDescription -like "*Microsoft Wi-Fi Direct Virtual Adapter*"
         } | Select-Object -First 1
     }
@@ -95,10 +121,10 @@ try {
         $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
         if (-not $existing) {
             New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -RemoteAddress 192.168.137.0/24 -Action Allow -Profile Any -ErrorAction Stop | Out-Null
-            Add-Action "已添加防火墙放行规则 ($ruleName: 192.168.137.0/24)"
+            Add-Action "已添加防火墙放行规则 (${ruleName}: 192.168.137.0/24)"
         } else {
             Enable-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Out-Null
-            Add-Action "防火墙放行规则 ($ruleName) 已就绪"
+            Add-Action "防火墙放行规则 (${ruleName}) 已就绪"
         }
     } catch {
         Add-Err "配置防火墙规则失败: $($_.Exception.Message)"

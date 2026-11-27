@@ -38,7 +38,7 @@ git clone https://github.com/Samtsirhc/antigravity-vpn-hotspot.git "$env:USERPRO
 
 ### 方式二：下载 Release 压缩包
 
-从 [Releases](https://github.com/Samtsirhc/antigravity-vpn-hotspot/releases) 下载 `vpn-hotspot-v1.0.0.zip`，解压到：
+从 [Releases](https://github.com/Samtsirhc/antigravity-vpn-hotspot/releases) 下载最新版本的 `vpn-hotspot-v*.zip`（例如 `vpn-hotspot-v1.0.1.zip`），解压到：
 
 ```text
 C:\Users\<你的用户名>\.gemini\config\plugins\vpn-hotspot\

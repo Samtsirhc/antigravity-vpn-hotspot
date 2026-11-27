@@ -24740,6 +24740,7 @@ import fs2 from "node:fs";
 import path2 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
+var NETWORK_CACHE_TTL_MS = 8e3;
 function encodeUtf8Base64(text) {
   return Buffer.from(text, "utf8").toString("base64");
 }
@@ -24763,9 +24764,15 @@ function parseTrailingJson(stdout) {
 var HotspotBridge = class {
   scriptsDir;
   dataDir;
+  lastNetInspect = null;
+  lastNetInspectAt = 0;
+  netInspectInFlight = null;
   constructor(pluginRoot2, dataDir2) {
     this.scriptsDir = path2.join(pluginRoot2, "server", "scripts");
     this.dataDir = dataDir2;
+  }
+  invalidateNetworkCache() {
+    this.lastNetInspectAt = 0;
   }
   async runPsScript(scriptName, extraArgs, timeoutMs = 2e4) {
     const scriptPath = path2.join(this.scriptsDir, scriptName);
@@ -24779,7 +24786,7 @@ var HotspotBridge = class {
   }
   async getStatus() {
     try {
-      return await this.runPsScript("hotspot-ctl.ps1", ["-Action", "status"], 12e3);
+      return await this.runPsScript("hotspot-ctl.ps1", ["-Action", "status"], 15e3);
     } catch (err) {
       return {
         ok: false,
@@ -24799,35 +24806,75 @@ var HotspotBridge = class {
     if (opts.ssid) args.push("-SsidBase64", encodeUtf8Base64(opts.ssid));
     if (opts.passphrase) args.push("-PassphraseBase64", encodeUtf8Base64(opts.passphrase));
     if (opts.band) args.push("-Band", opts.band);
-    return this.runPsScript("hotspot-ctl.ps1", args, 25e3);
+    try {
+      return await this.runPsScript("hotspot-ctl.ps1", args, 25e3);
+    } finally {
+      this.invalidateNetworkCache();
+    }
   }
   async stop() {
-    return this.runPsScript("hotspot-ctl.ps1", ["-Action", "stop"], 15e3);
+    try {
+      return await this.runPsScript("hotspot-ctl.ps1", ["-Action", "stop"], 15e3);
+    } finally {
+      this.invalidateNetworkCache();
+    }
   }
   async configure(opts) {
     const args = ["-Action", "configure"];
     if (opts.ssid) args.push("-SsidBase64", encodeUtf8Base64(opts.ssid));
     if (opts.passphrase) args.push("-PassphraseBase64", encodeUtf8Base64(opts.passphrase));
     if (opts.band) args.push("-Band", opts.band);
-    return this.runPsScript("hotspot-ctl.ps1", args, 25e3);
-  }
-  async inspectNetwork() {
     try {
-      return await this.runPsScript("net-inspect.ps1", [], 12e3);
-    } catch (err) {
-      return {
-        ok: false,
-        isAdmin: false,
-        tethering: null,
-        hotspotAdapter: null,
-        mihomoAdapter: null,
-        wlanAdapter: null,
-        services: { icssvc: null, SharedAccess: null },
-        firewall: { hotspotRulePresent: false, ruleName: "", profiles: [] },
-        clients: [],
-        error: err instanceof Error ? err.message : String(err)
-      };
+      return await this.runPsScript("hotspot-ctl.ps1", args, 25e3);
+    } finally {
+      this.invalidateNetworkCache();
     }
+  }
+  async inspectNetwork(options) {
+    const force = Boolean(options?.force);
+    const now = Date.now();
+    if (!force && this.lastNetInspect && now - this.lastNetInspectAt < NETWORK_CACHE_TTL_MS) {
+      return this.lastNetInspect;
+    }
+    if (!force && this.netInspectInFlight) {
+      return this.netInspectInFlight;
+    }
+    const runPromise = (async () => {
+      try {
+        const fresh = await this.runPsScript("net-inspect.ps1", [], 15e3);
+        if (fresh && fresh.ok) {
+          this.lastNetInspect = fresh;
+          this.lastNetInspectAt = Date.now();
+          return fresh;
+        }
+        return this.lastNetInspect ?? fresh;
+      } catch (err) {
+        if (this.lastNetInspect) {
+          return this.lastNetInspect;
+        }
+        return {
+          ok: false,
+          isAdmin: false,
+          tethering: null,
+          hotspotAdapter: null,
+          mihomoAdapter: null,
+          wlanAdapter: null,
+          services: { icssvc: null, SharedAccess: null },
+          firewall: { hotspotRulePresent: false, ruleName: "", profiles: [] },
+          clients: [],
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    })();
+    if (!force) {
+      this.netInspectInFlight = runPromise;
+      runPromise.finally(() => {
+        if (this.netInspectInFlight === runPromise) {
+          this.netInspectInFlight = null;
+        }
+      });
+    }
+    return runPromise;
   }
   async triggerAdminRepair(resetNat = false) {
     const scriptPath = path2.join(this.scriptsDir, "admin-repair.ps1");
@@ -24856,6 +24903,7 @@ var HotspotBridge = class {
         timeout: 45e3,
         windowsHide: true
       });
+      this.invalidateNetworkCache();
       if (fs2.existsSync(resultPath)) {
         const raw = fs2.readFileSync(resultPath, "utf8").replace(/^\uFEFF/, "");
         return JSON.parse(raw);
@@ -24867,6 +24915,7 @@ var HotspotBridge = class {
         error: "No result file returned"
       };
     } catch (err) {
+      this.invalidateNetworkCache();
       return {
         ok: false,
         actions: [],
@@ -25317,14 +25366,15 @@ function evaluateAuditReport(params) {
   }
   const sharedRunning = params.network.services.SharedAccess?.status === "Running";
   const icsRunning = params.network.services.icssvc?.status === "Running";
-  const mihomoPrivate = params.network.mihomoAdapter?.networkCategory === "Private";
+  const mihomoCategory = params.network.mihomoAdapter?.networkCategory ?? "\u672A\u77E5";
+  const mihomoTrusted = mihomoCategory === "Private" || mihomoCategory === "DomainAuthenticated";
   const hotspotFwdEnabled = hotspotNic?.forwarding === "Enabled";
   if (!params.network.tethering?.isOn) {
     checks.push({
       id: "win-routing",
       label: "Windows \u70ED\u70B9\u8F6C\u53D1\u4E0E NAT",
-      status: mihomoPrivate ? "pass" : "warn",
-      detail: `Mihomo \u7F51\u5361\u5206\u7C7B=${params.network.mihomoAdapter?.networkCategory ?? "\u672A\u77E5"} \xB7 \u70ED\u70B9\u672A\u542F\u52A8`
+      status: mihomoTrusted ? "pass" : "warn",
+      detail: `Mihomo \u7F51\u5361\u5206\u7C7B=${mihomoCategory} \xB7 \u70ED\u70B9\u672A\u542F\u52A8`
     });
   } else if (!sharedRunning || !icsRunning) {
     score -= 20;
@@ -25348,14 +25398,14 @@ function evaluateAuditReport(params) {
       fixHint: "\u70B9\u51FB\u300C\u4E00\u952E\u7BA1\u7406\u5458\u4FEE\u590D\u300D\u542F\u7528\u70ED\u70B9 IPv4 \u8F6C\u53D1\uFF0C\u6216\u5207\u6362\u81F3\u300C\u5168\u5C40\u6258\u7BA1\u6A21\u5F0F\u300D"
     });
     recommendations.push("\u70ED\u70B9\u7F51\u5361 IPv4 Forwarding \u672A\u542F\u7528\uFF1A\u70B9\u51FB\u300C\u4E00\u952E\u7BA1\u7406\u5458\u4FEE\u590D\u300D\u6216\u5207\u6362\u5168\u5C40\u6258\u7BA1\u6A21\u5F0F");
-  } else if (!mihomoPrivate) {
+  } else if (!mihomoTrusted) {
     score -= 8;
     needsAdminRepair = true;
     checks.push({
       id: "win-routing",
       label: "Windows \u70ED\u70B9\u8F6C\u53D1\u4E0E NAT",
       status: "warn",
-      detail: `Mihomo \u7F51\u5361\u7F51\u7EDC\u914D\u7F6E\u4E3A ${params.network.mihomoAdapter?.networkCategory}\uFF08\u5EFA\u8BAE Private\uFF09`,
+      detail: `Mihomo \u7F51\u5361\u7F51\u7EDC\u914D\u7F6E\u4E3A ${mihomoCategory}\uFF08\u5EFA\u8BAE Private \u6216 DomainAuthenticated\uFF09`,
       fixHint: "\u70B9\u51FB\u300C\u4E00\u952E\u7BA1\u7406\u5458\u4FEE\u590D\u300D"
     });
   } else {
@@ -25510,8 +25560,12 @@ var MihomoClient = class {
       const sourceIP = String(m.sourceIP ?? "");
       const destinationIP = String(m.destinationIP ?? "");
       const host = String(m.host ?? "");
+      const processName = String(m.process ?? "");
+      const connType = String(m.type ?? "");
+      const inboundName = String(m.inboundName ?? "");
       const chains = Array.isArray(c.chains) ? c.chains.map(String) : [];
-      const isHotspotClient = sourceIP.startsWith("192.168.137.");
+      const isTunInbound = connType.toLowerCase() === "tun" || inboundName.toUpperCase().includes("TUN");
+      const isHotspotClient = sourceIP.startsWith("192.168.137.") || isTunInbound && !processName && (sourceIP === "198.18.0.1" || chains.includes("Hotspot"));
       const isPrivateDest = destinationIP.startsWith("192.168.") || destinationIP.startsWith("10.") || destinationIP.startsWith("127.") || destinationIP.startsWith("172.16.") || destinationIP === "";
       const isDirect = chains.some((ch) => ch.toUpperCase() === "DIRECT");
       const isDirectLeak = isHotspotClient && isDirect && !isPrivateDest;
@@ -25615,6 +25669,21 @@ var TrafficStreamMonitor = class {
       this.req.destroy();
       this.req = null;
     }
+  }
+  reconnectNow() {
+    this.stopped = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.req) {
+      try {
+        this.req.destroy();
+      } catch {
+      }
+      this.req = null;
+    }
+    this.connect();
   }
   getSnapshot() {
     return {
@@ -25881,6 +25950,7 @@ var bridge = new HotspotBridge(pluginRoot, dataDir);
 var localCfg = readClashLocalConfig();
 var mihomo = new MihomoClient(localCfg.controllerUrl, localCfg.secret);
 var cachedHotspotOn = false;
+var lastClashOnline = null;
 var lastExitInfo = null;
 var lastAuditReport = null;
 var delayCache = /* @__PURE__ */ new Map();
@@ -25934,7 +26004,7 @@ async function collectDashboard(options) {
   refreshLocalConfig();
   const settings = store.getSettings();
   const [netInspect, versionRes, configsRes, proxiesRes, connsRes] = await Promise.all([
-    bridge.inspectNetwork(),
+    bridge.inspectNetwork({ force: Boolean(options?.forceInspect) }),
     mihomo.getVersion().catch(() => null),
     mihomo.getConfigs().catch(() => null),
     mihomo.getProxies().catch(() => null),
@@ -25962,6 +26032,14 @@ async function collectDashboard(options) {
     store.startSession(null, null);
   }
   const clashOnline = Boolean(versionRes && configsRes);
+  const clashRecovered = clashOnline && lastClashOnline === false;
+  lastClashOnline = clashOnline;
+  if (clashRecovered) {
+    trafficMonitor.reconnectNow();
+    if (lastAuditReport?.checks.some((c) => c.id === "clash-api" && c.status === "fail")) {
+      lastAuditReport = null;
+    }
+  }
   let hasHotspotGroup = false;
   let activeGroup = "GLOBAL";
   let activeNode = null;
@@ -25994,7 +26072,10 @@ async function collectDashboard(options) {
   }
   const activeRegionCode = activeNode ? classifyNodeRegion(activeNode).code : null;
   const regions = buildRegionGroups(nodes, activeNode);
-  if (options?.refreshExitIp && clashOnline) {
+  const shouldProbeExitIp = Boolean(
+    clashOnline && (options?.refreshExitIp || clashRecovered && (!lastExitInfo || !lastExitInfo.ok))
+  );
+  if (shouldProbeExitIp) {
     const probe = getProbeProxy(settings.routingMode, hasHotspotGroup);
     lastExitInfo = await probeExitIp(probe.url, probe.label);
   }
@@ -26049,7 +26130,8 @@ async function collectDashboard(options) {
   const hotspotIpv6Disabled = netInspect.hotspotAdapter?.ipv6Enabled === void 0 || netInspect.hotspotAdapter?.ipv6Enabled === null ? null : !netInspect.hotspotAdapter.ipv6Enabled;
   const hotspotForwarding = netInspect.hotspotAdapter?.forwarding ?? "Unknown";
   const mihomoCategory = netInspect.mihomoAdapter?.networkCategory ?? "Unknown";
-  const needsAdminRepair = hotspot.isOn && (hotspotIpv6Disabled === false || sharedStatus !== "Running" || icsStatus !== "Running" || mihomoCategory !== "Private" || settings.routingMode === "hotspot-split" && hotspotForwarding !== "Enabled");
+  const mihomoTrusted = mihomoCategory === "Private" || mihomoCategory === "DomainAuthenticated";
+  const needsAdminRepair = hotspot.isOn && (hotspotIpv6Disabled === false || sharedStatus !== "Running" || icsStatus !== "Running" || !mihomoTrusted || settings.routingMode === "hotspot-split" && hotspotForwarding !== "Enabled");
   return {
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     hotspot,
@@ -26243,7 +26325,7 @@ function readUiHtml() {
 var server = new McpServer(
   {
     name: "vpn-hotspot-control",
-    version: "1.0.0"
+    version: "1.0.1"
   },
   {
     capabilities: {
@@ -26307,7 +26389,7 @@ server.registerTool(
   },
   async (args) => {
     const shouldProbe = args?.refreshExitIp ?? !lastExitInfo;
-    const dash = await collectDashboard({ refreshExitIp: shouldProbe });
+    const dash = await collectDashboard({ refreshExitIp: shouldProbe, forceInspect: true });
     return {
       content: [{ type: "text", text: summarizeDashboardText(dash, "VPN \u70ED\u70B9\u63A7\u5236\u53F0\u5DF2\u5C31\u7EEA\uFF1A") }],
       structuredContent: dash
@@ -26554,7 +26636,7 @@ server.registerTool(
     refreshLocalConfig();
     const settings = store.getSettings();
     const [netInspect, configsRes, proxiesRes, connsRes] = await Promise.all([
-      bridge.inspectNetwork(),
+      bridge.inspectNetwork({ force: true }),
       mihomo.getConfigs().catch(() => null),
       mihomo.getProxies().catch(() => null),
       mihomo.getConnections().catch(() => null)
@@ -26606,12 +26688,17 @@ server.registerTool(
     title: "Poll dashboard state",
     description: "App-only polling endpoint for live metrics, devices, and hotspot state.",
     inputSchema: {
-      refreshExitIp: external_exports.boolean().optional()
+      refreshExitIp: external_exports.boolean().optional(),
+      forceRefresh: external_exports.boolean().optional()
     },
     _meta: APP_ONLY_META
   },
   async (args) => {
-    const dash = await collectDashboard({ refreshExitIp: Boolean(args?.refreshExitIp) });
+    const force = Boolean(args?.forceRefresh);
+    const dash = await collectDashboard({
+      refreshExitIp: Boolean(args?.refreshExitIp || force),
+      forceInspect: force
+    });
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: dash
