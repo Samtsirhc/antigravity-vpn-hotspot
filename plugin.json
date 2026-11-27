@@ -1,0 +1,18 @@
+{
+  "name": "vpn-hotspot",
+  "displayName": "VPN 热点控制台",
+  "description": "一键启停 Windows 移动热点并切换美国、日本、新加坡等 VPN 地区节点，内置实时流量波形、接入设备监控、连接审计与防泄露体检。",
+  "version": "1.0.0",
+  "author": {
+    "name": "Samtsirhc",
+    "url": "https://github.com/Samtsirhc"
+  },
+  "homepage": "https://github.com/Samtsirhc/antigravity-vpn-hotspot",
+  "repository": "https://github.com/Samtsirhc/antigravity-vpn-hotspot",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 VPN 热点控制台并执行一次防泄露体检",
+    "启动美国 VPN 热点并自动选择延迟最低的节点",
+    "将热点切换到日本或新加坡，并验证出口 IP 是否一致"
+  ]
+}

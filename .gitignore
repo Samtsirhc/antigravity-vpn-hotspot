@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+server/node_modules/
+ui/node_modules/
+
+# Local runtime & test data
+.data/
+.test-data/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Release zip artifacts (published via GitHub Releases)
+release/
+*.zip
